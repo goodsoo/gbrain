@@ -38,7 +38,9 @@ import type { Action } from '../agent-output.ts';
 import { inspectLock, LockStolenError, LockUnavailableError, syncLockId, withRefreshingLock } from '../db-lock.ts';
 import { currentRunDeadline, lastForwardProgressAt, noteForwardProgress } from '../forward-progress.ts';
 import { faultPoint } from './fault-points.ts';
+import { MANAGED_SYNC_PASS_OP } from './sync-pass-row.ts';
 import { VERSION } from '../../version.ts';
+import { LEASE_BEACON_QUEUE } from '../minions/protected-names.ts';
 
 export const DRAIN_LEASE_TTL_MINUTES = 2;
 export const DRAIN_LEASE_REFRESH_MS = 20_000;
@@ -48,7 +50,7 @@ export const LEASE_RETRY_AFTER_MS = 60_000;
 /** A follower stops this long before its watchdog would (or half its window, when the window is shorter). */
 const FOLLOW_MARGIN_MS = 30_000;
 /** The minion queue of the holder records (also the beacon older binaries' `liveSyncJob` sees); no worker serves it. */
-export const LEASE_BEACON_QUEUE = 'gbrain-drain-lease';
+export { LEASE_BEACON_QUEUE };
 /** A holder with no commit and no cursor save for this long is wedged (the in-pass governor's no-progress window). */
 export const HOLDER_STALL_MS = 5 * 60_000;
 /** How often a following run prints the holder's progress: on a terminal, and otherwise. */
@@ -64,7 +66,12 @@ export interface DrainHolder { kind: DrainHolderKind | 'unknown'; id: string | n
   version: string | null; progress: DrainHolderProgress | null }
 /** `safe_to_loop` and `retry_after_ms` are the `next` fields of the drain's other owner stops (`owner_wedged_here`). */
 export interface DrainLeaseHeld { code: typeof SYNC_DRAIN_LEASE_HELD; holder: DrainHolder | null; retry_after_ms: number; safe_to_loop: true; lost?: true; fix: Action }
-interface DrainLease { lockId: string; sourceId: string; token: string; signal: AbortSignal }
+/**
+ * `tailClear`: a pass under this lease read that no tail is owed, and nothing under it owed one since (`withSyncTail` reads none).
+ * `idleClear` (GBRA-133): the last pass under this lease was an idle tick whose pin read no hold, no hold summary, no
+ * recorded failure of the source and no owed tail, so the settles that only act on those (sync-idle-skips.ts) have nothing to do.
+ */
+interface DrainLease { lockId: string; sourceId: string; token: string; signal: AbortSignal; tailClear?: boolean; idleClear?: boolean }
 
 const leases = new AsyncLocalStorage<ReadonlyMap<string, DrainLease>>();
 
@@ -86,6 +93,30 @@ export async function assertDrainLease(tx: Pick<BrainEngine, 'executeRaw'>, sour
   if (!rows.length) throw new LockStolenError(lease.lockId, `the drain lease of source ${sourceId} is no longer held by this pass`);
 }
 
+/** GBRA-133: the longest a transaction holding the fence stays open (plus the item that crosses it); a renewal times out after 30 s. */
+export const FENCED_SLICE_MS = 5_000;
+
+/**
+ * GBRA-133: `write` for each item in fenced transactions of at most `FENCED_SLICE_MS`. The fence holds the lock row
+ * `FOR SHARE`, which blocks this lease's own renewal and release until the transaction ends: one transaction that wrote a
+ * round's holds at 65 ms per round trip stayed open for 14 minutes, every renewal timed out and the lease lapsed under the
+ * pass. Each slice is fenced again, so a lapsed lease stops the writes at the next slice. `committed` sees each slice once it commits.
+ */
+export async function inFencedSlices<T>(engine: BrainEngine, sourceId: string, items: readonly T[],
+  write: (tx: BrainEngine, item: T) => Promise<void>, committed?: (slice: readonly T[]) => void): Promise<void> {
+  for (let start = 0; start < items.length;) {
+    const end = await engine.transaction(async tx => {
+      await assertDrainLease(tx, sourceId);
+      const began = performance.now();
+      let next = start;
+      do await write(tx, items[next++]!); while (next < items.length && performance.now() - began < FENCED_SLICE_MS);
+      return next;
+    });
+    committed?.(items.slice(start, end));
+    start = end;
+  }
+}
+
 const iso = (value: Date | null | undefined) => value ? value.toISOString() : null;
 
 /** The live holder of a source's drain lease (kind and id from the row this module writes beside the lock), or null. */
@@ -100,22 +131,28 @@ export async function readDrainHolder(engine: BrainEngine, sourceId: string): Pr
     progress: await holderProgress(engine, sourceId, snap.acquired_at).catch(() => null) };
 }
 
-/** The source's managed-sync commits since `since`, and its last commit or cursor save at all. */
+/**
+ * The source's managed-sync commits since `since`, and its last commit, cursor save, (#6712 PR 4b, design v3.2 §3.7)
+ * pass row write or (#7327) hold write at all: a pass writes its row at the pin, per batch and at the stamp, and every
+ * hold it writes or re-screens touches the source's hold summary row, so a pass screening only holds is progressing.
+ */
 async function holderProgress(engine: Pick<BrainEngine, 'executeRaw'>, sourceId: string, since: Date | null): Promise<DrainHolderProgress> {
   const [row] = await engine.executeRaw<{ committed: number | string; last_committed_at: Date | string | null; last_saved_at: Date | string | null }>(`
     SELECT (SELECT count(*) FROM persistence_requests r WHERE r.worktree_id=b.worktree_id AND r.state='committed'
         AND COALESCE(r.intent->>'kind','') LIKE 'managed_sync_%' AND r.completed_at >= $2::timestamptz) AS committed,
       (SELECT max(r.completed_at) FROM persistence_requests r WHERE r.worktree_id=b.worktree_id AND r.source_incarnation=b.source_incarnation
         AND r.state='committed' AND COALESCE(r.intent->>'kind','') LIKE 'managed_sync_%') AS last_committed_at,
-      (SELECT max(c.updated_at) FROM op_checkpoints c WHERE c.op='managed-sync' AND c.completed_keys->0->>'sourceId'=$1) AS last_saved_at
-    FROM persistence_source_bindings b WHERE b.source_id=$1`, [sourceId, (since ?? new Date(0)).toISOString()]);
+      GREATEST((SELECT max(c.updated_at) FROM op_checkpoints c WHERE c.op='managed-sync' AND c.completed_keys->0->>'sourceId'=$1),
+        (SELECT c.updated_at FROM op_checkpoints c WHERE c.op=$3 AND c.fingerprint=b.source_id||':'||b.source_incarnation::text),
+        (SELECT c.updated_at FROM op_checkpoints c WHERE c.op='sync-hold-summary' AND c.fingerprint=b.source_id||':'||b.source_incarnation::text)) AS last_saved_at
+    FROM persistence_source_bindings b WHERE b.source_id=$1`, [sourceId, (since ?? new Date(0)).toISOString(), MANAGED_SYNC_PASS_OP]);
   const at = (value: Date | string | null | undefined) => value == null ? null : new Date(value).toISOString();
   const committedAt = at(row?.last_committed_at), savedAt = at(row?.last_saved_at);
   return { committed: Number(row?.committed ?? 0), last_committed_at: committedAt,
     last_progress_at: [committedAt, savedAt].filter((value): value is string => !!value).sort().pop() ?? null };
 }
 
-/** A holder that has held the lease, and made no commit or cursor save, for `HOLDER_STALL_MS`. */
+/** A holder that has held the lease, and made no commit, cursor save or hold write, for `HOLDER_STALL_MS`. */
 export function holderStalled(holder: DrainHolder | null, now = Date.now()): boolean {
   if (!holder?.started_at || !holder.progress) return false;
   const since = Math.max(Date.parse(holder.started_at), holder.progress.last_progress_at ? Date.parse(holder.progress.last_progress_at) : 0);
@@ -197,10 +234,11 @@ export interface DrainLeaseOptions {
  * `remove_on_fail` drop a dead holder's row instead of queueing it. It is renewed with the lease and deleted on release.
  */
 async function writeHolderRecord(engine: BrainEngine, sourceId: string, lease: DrainLease, holder: DrainHolderRef): Promise<void> {
-  await engine.executeRaw(`DELETE FROM minion_jobs WHERE queue=$1 AND name='sync' AND data->>'sourceId'=$2`, [LEASE_BEACON_QUEUE, sourceId]);
-  await engine.executeRaw(`INSERT INTO minion_jobs(name,queue,status,submission_authority,data,max_attempts,max_stalled,lock_token,lock_until,started_at,remove_on_complete,remove_on_fail)
-    VALUES('sync',$1,'active','{"version":1,"kind":"application"}'::jsonb,$2::text::jsonb,1,0,$3,now()+make_interval(mins => $4),now(),true,true)`,
-    [LEASE_BEACON_QUEUE, JSON.stringify({ sourceId, drain_lease_beacon: { kind: holder.kind, id: holder.id ?? null, version: VERSION } }), lease.token, DRAIN_LEASE_TTL_MINUTES]);
+  // One statement: the insert reads the delete's count, so a former holder's row goes first.
+  await engine.executeRaw(`WITH gone AS (DELETE FROM minion_jobs WHERE queue=$1 AND name='sync' AND data->>'sourceId'=$5 RETURNING 1)
+    INSERT INTO minion_jobs(name,queue,status,submission_authority,data,max_attempts,max_stalled,lock_token,lock_until,started_at,remove_on_complete,remove_on_fail)
+    SELECT 'sync',$1,'active','{"version":1,"kind":"application"}'::jsonb,$2::text::jsonb,1,0,$3,now()+make_interval(mins => $4),now(),true,true FROM (SELECT count(*) FROM gone) g`,
+    [LEASE_BEACON_QUEUE, JSON.stringify({ sourceId, drain_lease_beacon: { kind: holder.kind, id: holder.id ?? null, version: VERSION } }), lease.token, DRAIN_LEASE_TTL_MINUTES, sourceId]);
 }
 
 /**
@@ -215,6 +253,8 @@ export async function withDrainLease(engine: BrainEngine, sourceId: string, opts
   const startedAt = Date.now();
   let seen: string | undefined, reportedAt = 0;
   for (;;) {
+    // The holder row's delete and the lock's release share a round trip: the delete is awaited once the lock is released.
+    let released: Promise<unknown> | undefined;
     try {
       return await withRefreshingLock(engine, lockId, async (signal, handle) => {
         const lease: DrainLease = { lockId, sourceId, token: handle.acquisitionToken, signal };
@@ -231,9 +271,9 @@ export async function withDrainLease(engine: BrainEngine, sourceId: string, opts
           return await leases.run(store, () => work(signal));
         } finally {
           clearInterval(beacon);
-          await engine.executeRaw('DELETE FROM minion_jobs WHERE queue=$1 AND lock_token=$2', [LEASE_BEACON_QUEUE, lease.token]).catch(() => undefined);
+          released = engine.executeRaw('DELETE FROM minion_jobs WHERE queue=$1 AND lock_token=$2', [LEASE_BEACON_QUEUE, lease.token]).catch(() => undefined);
         }
-      }, { ttlMinutes: DRAIN_LEASE_TTL_MINUTES, refreshIntervalMs: DRAIN_LEASE_REFRESH_MS });
+      }, { ttlMinutes: DRAIN_LEASE_TTL_MINUTES, refreshIntervalMs: DRAIN_LEASE_REFRESH_MS }).finally(() => released);
     } catch (error) {
       if (error instanceof LockStolenError && error.lockId === lockId) {
         return leaseHeldResult(sourceId, await readDrainHolder(engine, sourceId).catch(() => null), { lost: true, remote: opts.remote, resumeArgv: opts.resumeArgv });

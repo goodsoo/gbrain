@@ -6,7 +6,7 @@ import { targetedWithdrawalEffect, upgradeWithdrawalEffect } from './effect-targ
 import { existsSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
-import { PERSISTENCE_PROTOCOL_PREDICATE } from './protocol.ts';
+import { isPersistenceDeclaration, PERSISTENCE_PROTOCOL_PREDICATE } from './protocol.ts';
 import type { GBrainConfig } from '../config.ts';
 import type { PageSnapshot } from '../page-state/types.ts';
 import { OperationError, opError } from '../ops/contract.ts';
@@ -16,7 +16,8 @@ import { serializePageToMarkdown } from '../markdown.ts';
 import { isSegmentedPage } from '../page-body/page-shape.ts';
 import { isWriteTargetContained } from '../path-confine.ts';
 import { materializePageSnapshot } from '../page-state/materialize.ts';
-import { installPageEmbeddings, readProjectionSnapshot } from '../page-state/projections.ts';
+import { embeddingInputContext, embeddingWriteTarget, installPageEmbeddings, readProjectionSnapshot } from '../page-state/projections.ts';
+import { acceptedEmbeddingInputHashes } from '../embedding-input-hash.ts';
 import { embedSegmentedPage, readSegmentedEmbedPage, type SegmentedEmbedPage } from '../page-body/segmented-embedding.ts';
 import { resolveProvenanceStamp, stampIfPageProvenanceComplete } from '../embed-stale.ts';
 import { currentEmbeddingSignature, embedBatch } from '../embedding.ts';
@@ -38,15 +39,19 @@ import { atomicStagingPath } from '../atomic-write.ts';
 import { isSourceDbOnlySlug } from './source-storage.ts';
 import { advanceEffectCursor, claimCoalescedGitEffects, claimPersistenceEffect, completeEffect, effectClaimKeeper, failEffect, hasRearmableTargets, mirrorGates, parkEffect, rearmWithheldTargets, renewPersistenceEffectClaim, requeueEffect, retryEffect, singleFileGitEffect, type MirrorGate } from './effect-journal.ts';
 import { guardEffectSource, recoverEffectPublication, reserveEffectRecovery } from './effect-recovery.ts';
-import { commitGitTargets, DURABILITY_NOT_ENABLED, publishGitEffect, pushGitRoot, type GitEffectOwner } from './effect-git.ts';
+import { commitGitTargets, DURABILITY_NOT_ENABLED, gitRootAhead, publishGitEffect, pushGitRoot, type GitEffectOwner } from './effect-git.ts';
 import { retryIndexLockParks } from './effect-retry.ts';
+import { assertSegmentedMirrorGate, resumeGatedMirrors } from './segmented-mirror-gate.ts';
 import { gitDurabilityPolicy } from './git-durability-policy.ts';
 import { EFFECT_FAULT_POINTS, faultPoint } from './fault-points.ts';
 import { dispatchFactsBackstopEffect } from './effect-facts.ts';
 import { runLinksEffect } from './effect-links.ts';
 import { PARK_AFTER_FAILURES, WITHHELD_BY_MIRROR, type EffectRecovery, type GitCommitNote, type PersistenceEffect, type SkippedTarget } from './effect-model.ts';
 import { fileContentHash } from './large-file.ts';
-import { isSyncMetafile } from '../sync.ts';
+import { isSyncMetafile, metafileIsPage, readMetafilePagesMode } from '../sync.ts';
+import { diskMetafileHeads } from '../sync-metafile-pages.ts';
+import { resolveSourceLocalFilePath } from '../markdown.ts';
+import { scannerSlugRootMode } from '../write-through.ts';
 import { recoveryStagingFile } from './staging.ts';
 import { selectEffectRecoveries } from './effect-recovery-scan.ts';
 import { nativeFileTarget } from './native-file-target.ts';
@@ -163,11 +168,19 @@ async function skipTarget(engine: BrainEngine, effect: PersistenceEffect, snapsh
 }
 
 /**
- * #5396: sync never imports a metafile (RESOLVER.md carries the managed durability block by design),
- * so its legacy page and file diverge; a scan never publishes either one to the other.
+ * #5396: sync never imports a scaffolding metafile (RESOLVER.md carries the managed durability block by design),
+ * so its legacy page and file diverge; a scan never publishes either one to the other. GBRA-150: a nested one whose
+ * file on disk is typed (`sync.metafile_pages typed`) is an ordinary synced page, published like any other.
  */
-function isMetafilePage(snapshot: PageSnapshot): boolean {
-  return !!snapshot.page.source_path && isSyncMetafile(snapshot.page.source_path);
+async function isMetafilePage(engine: BrainEngine, sourceId: string, snapshot: PageSnapshot, binding: WorktreeBinding | null | undefined): Promise<boolean> {
+  const sourcePath = snapshot.page.source_path;
+  if (!sourcePath || !isSyncMetafile(sourcePath)) return false;
+  if (!binding?.local_path) return true;
+  const root = join(binding.local_path, binding.relative_path);
+  const file = resolveSourceLocalFilePath(root, sourcePath, snapshot.page.slug, await scannerSlugRootMode(engine, sourceId, root));
+  if (!file) return true;
+  const path = relative(root, file).split(sep).join('/');
+  return !metafileIsPage(path, diskMetafileHeads(root)(path), await readMetafilePagesMode(engine));
 }
 
 function isFileDatabaseDrift(error: unknown): boolean {
@@ -219,7 +232,7 @@ async function mirrorPage(engine: BrainEngine, effect: PersistenceEffect, bindin
   if (snapshot.sourceIncarnation !== effect.source_incarnation) throw opError('source_changed', 'The mirror source was replaced.',
     `Source ${effect.source_id} was replaced after this withdrawal mirror was queued, so the effect ends without writing; the new source has its own effects. Check the owner if files still look stale.`,
     { fix: effectStatusFix(effect) });
-  if (isMetafilePage(snapshot)) { await materializeAndAdvance(engine, effect, snapshot, opts.hostId, 'metafile'); return; }
+  if (await isMetafilePage(engine, effect.source_id, snapshot, binding)) { await materializeAndAdvance(engine, effect, snapshot, opts.hostId, 'metafile'); return; }
   // A segmented page's file is streamed from its segments (unreadPageFile), never rendered as one string, and only once
   // the page has a file to rewrite: its comparison reads the stored body, never the rendered file.
   const segmented = isSegmentedPage(snapshot.page);
@@ -234,7 +247,11 @@ async function mirrorPage(engine: BrainEngine, effect: PersistenceEffect, bindin
       await materializeAndAdvance(engine, effect, snapshot, opts.hostId);
       return;
     }
+    const approved = effect.data.approved_file?.slug === snapshot.page.slug ? effect.data.approved_file : undefined;
+    if (approved && file.expectedBeforeHash !== approved.file_sha256) { await materializeAndAdvance(engine, effect, snapshot, opts.hostId, 'preview_changed'); return; }
+    if (segmented) await assertSegmentedMirrorGate(engine, effect, snapshot.page.slug, opts.hostId);
     content = segmented ? await unreadPageFile(engine, snapshot, keep) : file.content as string;
+    if (approved && fileContentHash(content) !== approved.expected_sha256) { await materializeAndAdvance(engine, effect, snapshot, opts.hostId, 'preview_changed'); return; }
   } catch (error) {
     // A segmented page whose fence a withdrawal cannot read whole (page_body_segmented) retries and parks like any failed
     // target, so writer status and doctor list it; only a file that differs from the database is passed by.
@@ -322,11 +339,17 @@ async function publishGitPage(engine: BrainEngine, effect: PersistenceEffect, bi
   }
   // Only a page walk reads snapshots; a single-file effect completes by its recorded hash.
   const snapshot = await selectedEffectPage(engine, effect);
-  if (!snapshot) { await completeEffect(engine, effect); return; }
+  if (!snapshot) {
+    // #7089: a page an earlier attempt committed but failed to push may since have been skipped (its file removed or
+    // edited), so a walk that ends while the root is ahead of its upstream pushes before it completes.
+    const durable = hardened ?? (await gitDurabilityPolicy(binding, root)).durable;
+    await completeEffect(engine, effect, durable && await gitRootAhead(root, opts.signal) ? await pushGitRoot(root, opts.signal) : {});
+    return;
+  }
   attempt.target = snapshot.page.slug;
   const verdict = await mirrorVerdict(engine, effect, attempt, snapshot.page.slug);
   if (verdict === 'handled') return;
-  if (isMetafilePage(snapshot)) { await skipTarget(engine, effect, snapshot, 'metafile'); return; }
+  if (await isMetafilePage(engine, effect.source_id, snapshot, binding)) { await skipTarget(engine, effect, snapshot, 'metafile'); return; }
   const keep = effectClaimKeeper(engine, effect, effectRenewalIntervalMs);
   const content = snapshot.page.deleted_at || isSegmentedPage(snapshot.page) ? null : serializePageToMarkdown(snapshot.page, snapshot.tags);
   let file: Awaited<ReturnType<typeof prepareFileTarget>>;
@@ -345,6 +368,11 @@ async function publishGitPage(engine: BrainEngine, effect: PersistenceEffect, bi
     { fix: effectStatusFix(effect) });
   const path = file.path;
   if (!existsSync(path)) { await materializeAndAdvance(engine, effect, snapshot, opts.hostId); return; }
+  // A repair's Git target commits only the render its preview approved (the mirror refused anything else).
+  if (effect.data.approved_file?.slug === snapshot.page.slug && persistenceFileHash(path) !== effect.data.approved_file.expected_sha256) {
+    await skipTarget(engine, effect, snapshot, 'preview_changed');
+    return;
+  }
   if (snapshot.page.deleted_at && existsSync(path)) { await finishPage(engine, effect, snapshot, { reason: 'deleted_page_file_present' }); return; }
   if (!isWriteTargetContained(path, join(root, binding.relative_path))) throw gitTargetEscaped(effect);
   if (isSourceDbOnlySlug(join(root, binding.relative_path), snapshot.page.slug, 'not_db_only')) {
@@ -385,14 +413,25 @@ export async function readEmbeddingEffectProjection(engine: BrainEngine, effect:
         { fix: effectStatusFix(effect) });
     }
     const column = prepared.embeddingColumn;
-    const completion = await tx.executeRaw<{ id: number; complete: boolean }>(`SELECT cc.id,
-      p.embedding_signature=$2 AND cc.${quoteIdentifier(column.name)} IS NOT NULL AND cc.embedded_at IS NOT NULL
-        AND cc.embedded_text_hash=md5(cc.chunk_text) AND cc.model IS NOT DISTINCT FROM $3 AS complete
+    const completion = await tx.executeRaw<{ id: number; chunk_text: string; chunk_source: string | null; embedding_input_hash: string | null; embedded: boolean; stamped: boolean }>(`SELECT cc.id,
+      cc.chunk_text, cc.chunk_source, cc.embedding_input_hash,
+      cc.${quoteIdentifier(column.name)} IS NOT NULL AND cc.embedded_at IS NOT NULL AND cc.embedded_text_hash=md5(cc.chunk_text)
+        AND cc.model IS NOT DISTINCT FROM $3 AS embedded,
+      p.embedding_signature=$2 AS stamped
       FROM content_chunks cc JOIN pages p ON p.id=cc.page_id WHERE p.id=$1 AND ${chunkGenerationFilter('p', 'cc', await chunkManifestReads(engine, tx))}`,
     [snapshot.page.id, signature, embeddingCompletionModel(column, signature, model)]);
-    const complete = new Set(completion.filter(chunk => chunk.complete === true).map(chunk => chunk.id));
+    // #7172: a vector whose recorded input (#5553: column, model, dimensions, wrapper tier and exact input) is one the
+    // current page accepts is current, whatever the page-level signature says; only the stamp is missing, so it is
+    // restamped (embedPage) rather than paid for again.
+    const target = await embeddingWriteTarget(tx);
+    const accepted = (chunk: { chunk_text: string; chunk_source: string | null; embedding_input_hash: string | null }) => chunk.embedding_input_hash !== null
+      && target.column.name === column.name && model === undefined
+      && acceptedEmbeddingInputHashes(embeddingInputContext(target, prepared.snapshot.page.title, prepared.snapshot.page.corpus_generation ?? null, prepared.chunks),
+        prepared.snapshot.page.contextual_retrieval_mode, chunk).includes(chunk.embedding_input_hash);
+    const complete = new Set(completion.filter(chunk => chunk.embedded === true && (chunk.stamped === true || accepted(chunk))).map(chunk => chunk.id));
     const pending = prepared.chunks.filter(chunk => !complete.has(chunk.id));
-    return { prepared, pending: pending.length && prepared.snapshot.page.contextual_retrieval_mode === 'per_chunk_synopsis' ? prepared.chunks : pending };
+    return { prepared, pending: pending.length && prepared.snapshot.page.contextual_retrieval_mode === 'per_chunk_synopsis' ? prepared.chunks : pending,
+      restamp: completion.some(chunk => chunk.stamped !== true) };
   });
 }
 
@@ -411,7 +450,16 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
   if (isEmbedSkipped(snapshot.page.frontmatter)) { await completeEffect(engine, effect, { embedding: 'skipped', reason: 'embed_skip' }); return; }
   const segmented = await readSegmentedEmbedPage(engine, { id: snapshot.page.id });
   if (segmented) { await embedSegmentedEffect(engine, config, effect, snapshot, segmented, signature, opts); return; }
-  const projection = await readEmbeddingEffectProjection(engine, effect, snapshot, opts.hostId, signature, opts.embedding?.model);
+  await faultPoint('effect:embedding:page_read', { effectId: effect.id, requestId: effect.request_id, sourceId: effect.source_id });
+  // A write that committed after the page read above leaves no projection at this revision to wait for: the effect is
+  // superseded, as when the page read already saw the newer revision; only the effect's own revision still unsealed retries.
+  const projection = await readEmbeddingEffectProjection(engine, effect, snapshot, opts.hostId, signature, opts.embedding?.model).catch(async error => {
+    if ((error as { code?: string }).code !== 'projection_pending' || targetedWithdrawalEffect(effect) || effect.data.source_scan) throw error;
+    const current = await selectedEffectPage(engine, effect);
+    if (!current || current.page.deleted_at || (current.revision === effect.revision && current.page.id === effect.data.page_id)) throw error;
+    return null;
+  });
+  if (!projection) { await completeEffect(engine, effect, { embedding: 'superseded', reason: 'revision_changed' }); return; }
   const { prepared } = projection;
   let pending = projection.pending;
   // A large page is metered as a whole under embed.max_usd_per_page (page-embedding-budget.ts).
@@ -508,6 +556,9 @@ async function embedPage(engine: BrainEngine, config: GBrainConfig, effect: Pers
       await completeEffect(engine, effect, { embedding: 'superseded', reason: 'revision_changed' }); return;
     }
     return;
+  }
+  if (projection.restamp && !(await installPageEmbeddings(engine, prepared, [], signature)).complete) {
+    await completeEffect(engine, effect, { embedding: 'superseded', reason: 'revision_changed' }); return;
   }
   await finishPage(engine, effect, snapshot);
 }
@@ -738,6 +789,7 @@ export async function runPersistenceEffects(engine: BrainEngine, config: GBrainC
 
 async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: EffectWorkerOptions, touched: Set<string>, derived: DerivedFailures): Promise<number> {
   const limit = Math.max(1, Math.min(opts.limit ?? 2, 20));
+  await resumeGatedMirrors(engine, opts.hostId);
   const recoveries = await selectEffectRecoveries(engine, opts.hostId, limit);
   let attempted = 0;
   for (const recovery of recoveries) {
@@ -772,7 +824,7 @@ async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: Ef
           const blocked = await tx.executeRaw('SELECT id FROM persistence_requests WHERE worktree_id=$1::uuid AND recovery IS NOT NULL LIMIT 1', [effect.worktree_id]);
           if (blocked.length) throw recoveryFirst(effect);
         }
-      });
+      }, { pipelineFirst: isPersistenceDeclaration });
       effect = await upgradeWithdrawalEffect(engine, effect, opts.hostId);
       if (effect.kind === 'git' || effect.kind === 'embedding') attempt.gate = (await mirrorGates(engine, [effect.request_id])).get(effect.request_id);
       if (effect.kind === 'withdrawal-mirror') await mirrorPage(engine, effect, binding, opts, attempt);
@@ -802,7 +854,7 @@ async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: Ef
   type DurabilityProbe = { durable: boolean } | { error: unknown };
   const probes = new Map<string, Promise<DurabilityProbe>>();
   const deferred: { effects: PersistenceEffect[]; binding: WorktreeBinding; hardened: Promise<DurabilityProbe> }[] = [];
-  const unpushed = new Map<string, { binding: WorktreeBinding; items: { effect: PersistenceEffect; git: string; target?: string }[] }>();
+  const unpushed = new Map<string, { binding: WorktreeBinding; items: { effect: PersistenceEffect; outcome: Record<string, unknown>; target?: string }[] }>();
   const commitGroup = async (effects: PersistenceEffect[], binding: WorktreeBinding & { local_path: string }) => {
     // A group yields to publications still queued for its worktree: a serial
     // producer (the grandfather step) publishes ahead and its Git work arrives
@@ -855,11 +907,15 @@ async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: Ef
       const outcomes = targets.length ? await commitGitTargets(binding.local_path, targets.map(t => t.path), opts.signal, notes,
         { writerLock: lock, onReclaim: () => { reclaimed = true; } }) : new Map();
       const pending = unpushed.get(binding.local_path) ?? { binding, items: [] };
+      // #7089: an absent target whose removal an earlier attempt committed (its push failed) joins the push like an
+      // unchanged one while the root is ahead of its upstream; on a root that is not ahead it completes without a push.
+      const ahead = [...outcomes.values()].some(outcome => !(outcome instanceof OperationError) && outcome.reason === 'target_absent')
+        && await gitRootAhead(binding.local_path, opts.signal);
       for (const { effect, path, attempt } of targets) {
         const outcome = outcomes.get(path)!;
         if (outcome instanceof OperationError) await recordFailure(engine, effect, outcome, opts.signal, attempt.target);
-        else if (outcome.reason === 'target_absent') await completeEffect(engine, effect, outcome);
-        else pending.items.push({ effect, git: outcome.git, target: attempt.target });
+        else if (outcome.reason === 'target_absent' && !ahead) await completeEffect(engine, effect, outcome);
+        else pending.items.push({ effect, outcome, target: attempt.target });
       }
       if (pending.items.length) unpushed.set(binding.local_path, pending);
     } catch (error) {
@@ -903,7 +959,7 @@ async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: Ef
           const blocked = await tx.executeRaw('SELECT id FROM persistence_requests WHERE worktree_id=$1::uuid AND recovery IS NOT NULL LIMIT 1', [effect.worktree_id]);
           if (blocked.length) throw recoveryFirst(effect);
           return null;
-        }).catch(error => error ?? new Error('effect guard failed')));
+        }, { pipelineFirst: isPersistenceDeclaration }).catch(error => error ?? new Error('effect guard failed')));
         if (guards.get(key)) throw guards.get(key);
         if (!binding.local_path) { await completeEffect(engine, effect, { git: 'skipped', reason: 'no_repo_configured' }); continue; }
         if (!mirrors.has(effect.source_id)) mirrors.set(effect.source_id, await sourceMirrorReadOnly(engine, effect.source_id));
@@ -974,10 +1030,10 @@ async function runEffectPass(engine: BrainEngine, config: GBrainConfig, opts: Ef
       if (!lock) throw writerBusy(items[0]!.effect);
       pushed = await pushGitRoot(root, opts.signal);
     } catch (error) { failure = error; } finally { await lock?.release(); }
-    for (const { effect, git, target } of items) {
+    for (const { effect, outcome, target } of items) {
       try {
         if (!pushed) throw failure;
-        await completeEffect(engine, effect, { git, ...pushed });
+        await completeEffect(engine, effect, { ...outcome, ...pushed });
       } catch (error) { await recordFailure(engine, effect, error, opts.signal, target); }
     }
   }
